@@ -101,7 +101,7 @@ export function updateInplacePrompts(job, type = 'swipe') {
         depth, true, core.extension_prompt_roles.USER);
 }
 
-export async function prepareInplace(job, feedback) {
+export async function prepareInplace(job, feedback, { skipPreSave = false } = {}) {
     const ctx = getContext();
     job.inplaceFeedback = ctx.substituteParams(getRegexedString(feedback, regex_placement.USER_INPUT));
     if (!job.inplaceFeedback.trim()) throw new Error('修改意见被用户输入正则清空');
@@ -156,7 +156,8 @@ export async function prepareInplace(job, feedback) {
         source.variables[job.attempt.swipeId] = clone(job.original.variables[job.attempt.swipeId]);
     }
     updateInplacePrompts(job);
-    await ctx.saveChat();
+    // Keep the undo record in memory even when skipping the full-chat checkpoint.
+    if (!skipPreSave) await ctx.saveChat();
 }
 
 export async function generateInplace(job) {

@@ -265,6 +265,7 @@ function settings() {
     if (!all[KEY] || typeof all[KEY] !== 'object') all[KEY] = {};
     let changed = false;
     if (typeof all[KEY].auto !== 'boolean') all[KEY].auto = false;
+    if (typeof all[KEY].skipPreSave !== 'boolean') all[KEY].skipPreSave = true;
     if (typeof all[KEY].feedback !== 'string' || PREVIOUS_DEFAULT_FEEDBACKS.includes(all[KEY].feedback)) {
         all[KEY].feedback = DEFAULT_FEEDBACK;
         changed = true;
@@ -534,7 +535,9 @@ async function rewrite(attempt, automatic = true, notice = null) {
     const quick = getQuickDraft(attempt.key);
     const quickText = quick.text.trim();
     const quickMode = quick.mode === 'replace' ? 'replace' : 'append';
-    const baseFeedback = composedFeedback(settings()).text;
+    const config = settings();
+    const { skipPreSave } = config;
+    const baseFeedback = composedFeedback(config).text;
     const feedback = quickText
         ? (quickMode === 'replace' || !baseFeedback
             ? quickText
@@ -558,13 +561,13 @@ ${quickText}`)
         prepareMvu(job);
         const instruction = feedback + (job.mvu?.active ? mvuFeedback : '');
         if (canRewriteInplace()) {
-            await prepareInplace(job, instruction);
+            await prepareInplace(job, instruction, { skipPreSave });
         } else {
             const { message, index } = appendFeedback(ctx, instruction, job);
             job.feedback = message;
             resetMvuFeedback(job);
             markStaging(job);
-            await ctx.saveChat();
+            if (!skipPreSave) await ctx.saveChat();
             if (!sameJob(job) || getContext().chat.at(-1) !== message) throw new Error('重写已取消或聊天已变化');
             await ctx.eventSource.emit(ctx.eventTypes.MESSAGE_SENT, index);
             if (!sameJob(job) || getContext().chat.at(-1) !== message) throw new Error('重写已取消或聊天已变化');
@@ -675,6 +678,10 @@ export function enable() {
         onMainModel: model => { routing.setMainModel(model); ui?.sync(); ui?.refresh(); },
         onRefreshMainModels: signal => routing.refreshModels({ profileId: '', model: '' }, signal),
         onMutation: () => markStaging(running),
+        onSkipPreSave: value => {
+            settings().skipPreSave = value;
+            getContext().saveSettingsDebounced();
+        },
         onAuto: value => {
             settings().auto = value; getContext().saveSettingsDebounced();
             if (!value) clearPending();

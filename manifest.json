@@ -1,9 +1,9 @@
 {
-    "display_name": "正文重写 · 独立版",
+    "display_name": "正文重写 · 快速版",
     "author": "wujimol",
-    "version": "3.5.1",
-    "description": "手动或自动重写正文，同楼保留各版；修改意见支持条目仓库、预设与角色绑定及顺序组合。无需修改酒馆本体。",
-    "homePage": "https://github.com/wujimol/SillyTavern-Auto-Rewrite",
+    "version": "3.5.1-fast.1",
+    "description": "默认跳过插件在重写前额外发起的整段聊天保存，可在设置中关闭。保留手动和自动重写、版本切换及完成后保存。",
+    "homePage": "https://github.com/errenmu530-coder/SillyTavern-Auto-Rewrite-Fast",
     "loading_order": 220,
     "requires": [],
     "optional": [],

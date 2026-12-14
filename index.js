@@ -3,10 +3,11 @@ import { getContext } from '../../../extensions.js';
 import { SWIPE_STATE } from '../../../constants.js';
 import { hasPendingFileAttachment } from '../../../chats.js';
 import { getRegexedString, regex_placement } from '../../regex/engine.js';
-import { createRewriteUI } from './ui.js';
+import { createRewriteUI } from './ui.js?v=3.5.1-fast.2';
 import { createModelRouting } from './model-routing.js';
 import { normalizeEntry, ensureFeedbackLibrary, composedFeedback, rebindCharacter } from './feedback-library.js';
-import { createBackgroundScheduler, disposeBackgroundDelays } from './background-scheduler.js';
+import { backgroundDelay, createBackgroundScheduler, disposeBackgroundDelays } from './background-scheduler.js';
+import { observeStream, releaseFinishedStream, resetStreamWatch } from './stream-save.js';
 import { mvuBusy, mvuFeedback, prepareMvu, resetMvuFeedback, finishMvu, syncMvuChat, waitMvuWindow } from './mvu-compat.js';
 import { canRewriteInplace, prepareInplace, generateInplace, commitInplace, restoreInplace,
     recoverInplace, ownsInplace, updateInplacePrompts, clearInplacePrompts, getInplaceReply, rememberStoppedInplace } from './inplace-rewrite.js';
@@ -305,10 +306,15 @@ function composerBusy() {
     return Boolean(document.getElementById('send_textarea')?.value.trim()) || hasPendingFileAttachment();
 }
 
+function fastMode(ctx) {
+    return ctx.extensionSettings?.[KEY]?.skipPreSave !== false;
+}
+
 function rewriteBlocker(ctx = getContext()) {
-    if (core.isChatSaving) return '正在保存聊天';
+    if (core.isChatSaving && !fastMode(ctx)) return '正在保存聊天';
     const stream = ctx.streamingProcessor;
     if (stream?.isFinished || stream?.isFinalizing || stream?.isStopped) return '正在完成回复收尾';
+    if (core.isChatSaving && core.is_send_press && !stream) return '正在完成回复收尾';
     if (core.is_send_press || stream) return '正在生成回复';
     if (core.swipeState === SWIPE_STATE.SWIPING) return '正在切换回复版本';
     if (core.swipeState === SWIPE_STATE.EDITING
@@ -318,7 +324,24 @@ function rewriteBlocker(ctx = getContext()) {
 }
 
 function isIdle(ctx = getContext()) {
-    return !rewriteBlocker(ctx);
+    // Switching versions and recovering interrupted jobs still require exclusive access.
+    return !core.isChatSaving && !rewriteBlocker(ctx);
+}
+
+function startBlocker(ctx, reply) {
+    const blocker = rewriteBlocker(ctx);
+    if (blocker === '正在完成回复收尾' && fastMode(ctx) && core.isChatSaving && !composerBusy() && !mvuBusy()) {
+        releaseFinishedStream(ctx, reply);
+    }
+    return blocker;
+}
+
+async function waitForResultWrite(job) {
+    // saveChatConditional can time out when a previous save is slow. Only the
+    // final write needs to queue behind it, not the generation request.
+    if (!job.skipPreSave || !core.isChatSaving || !sameJob(job)) return;
+    setStatus('重写已结束，等待上一笔保存完成后写入结果');
+    while (core.isChatSaving && sameJob(job)) await backgroundDelay(100);
 }
 
 function setStatus(text) {
@@ -361,10 +384,12 @@ function view() {
     const busyComposer = composerBusy();
     return { reply, link: running ? null : versionLink(reply), status, busy: Boolean(running), cancelled: Boolean(running?.cancelled),
         stopping: Boolean(running?.stopRequested), stopped: Boolean(saved?.stopped),
+        parallelSave: Boolean(running?.skipPreSave && core.isChatSaving),
         networkLabelAtStart: running?.networkLabelAtStart,
         receiving: Boolean(running?.generating && !running.generationFinished && !running.replyReceived && !running.stopRequested && !running.cancelled),
         canBrowse: Boolean(running && !running.cancelled && chatKey(ctx) === running.key && ctx.chat[running.index] === running.source),
-        idle: !blocker, canRewrite: !running && !busyComposer && (!blocker || blocker === '正在保存聊天'),
+        idle: !core.isChatSaving && !blocker, canRewrite: !running && !busyComposer
+            && (!blocker || blocker === '正在保存聊天' || (core.isChatSaving && blocker === '正在完成回复收尾')),
         waiting, waitingReason: waiting ? manualWait.blocker : '',
         blocker, composerBusy: busyComposer, timing: running?.timing ?? saved?.timing,
         quick: { ...getQuickDraft(reply?.key ?? chatKey(ctx)) } };
@@ -414,10 +439,10 @@ async function manualRewrite(attempt) {
     }
     const waitId = ++manualWaitId;
     const transient = new Set(['正在保存聊天', '正在完成回复收尾', '正在切换回复版本']);
-    let blocker = rewriteBlocker(ctx);
+    let blocker = startBlocker(ctx, reply);
     const startedAt = Date.now();
     try {
-        while (blocker && transient.has(blocker) && Date.now() - startedAt < (blocker === '正在保存聊天' ? 15000 : 4000)) {
+        while (blocker && transient.has(blocker) && Date.now() - startedAt < (core.isChatSaving ? 15000 : 4000)) {
             manualWait = { id: waitId, key: reply.key, index: reply.index, swipeId: reply.swipeId, blocker };
             ui?.refresh();
             await new Promise(resolve => setTimeout(resolve, 100));
@@ -428,7 +453,7 @@ async function manualRewrite(attempt) {
                 return;
             }
             reply = nextReply;
-            blocker = rewriteBlocker(nextCtx);
+            blocker = startBlocker(nextCtx, nextReply);
         }
     } finally {
         if (manualWait?.id === waitId) {
@@ -476,7 +501,7 @@ function drainQueue() {
         setStatus('聊天或回复已变化，已取消本次自动重写');
         return;
     }
-    const blocker = rewriteBlocker(ctx);
+    const blocker = startBlocker(ctx, attempt);
     if (blocker) { setStatus(blocker); scheduler?.retry(); return; }
     if (composerBusy()) { setStatus('输入框有草稿或附件，暂缓自动重写'); scheduler?.retry(); return; }
     // Capture the finalized text after receive/render handlers and MVU's
@@ -547,13 +572,13 @@ async function rewrite(attempt, automatic = true, notice = null) {
 ${quickText}`)
         : baseFeedback;
     if (!feedback) { notice?.finish(false); setStatus('当前没有生效的修改意见，请启用条目或填写即时意见'); ui?.openLibrary(); return; }
-    if (!matches(attempt, ctx) || !isIdle(ctx) || composerBusy()) { notice?.finish(false); return; }
+    if (!matches(attempt, ctx) || rewriteBlocker(ctx) || composerBusy()) { notice?.finish(false); return; }
     const now = Date.now();
     const firstStarted = Date.parse(attempt.message.gen_started);
     const job = { id: `rewrite-${now.toString(36)}-${Math.random().toString(36).slice(2)}`,
         key: attempt.key, index: attempt.index, attempt, source: attempt.message,
         original: structuredClone(attempt.message), prefix: ctx.chat.slice(0, attempt.index),
-        cancelled: false, generating: false, automatic, notice: notice ?? beginNotice(), quickUsedText: quickText,
+        cancelled: false, generating: false, automatic, skipPreSave, notice: notice ?? beginNotice(), quickUsedText: quickText,
         timing: { startedAt: automatic && Number.isFinite(firstStarted) ? Math.min(firstStarted, now) : now, rewriteStartedAt: now } };
     running = job;
     setStatus('正在准备重写');
@@ -606,6 +631,8 @@ ${quickText}`)
         await finishMvu(job, last, () => sameJob(job) && (job.inplace ? ownsInplace(job)
             : job.stopRequested ? ownsTail(job) : getContext().chat.at(-1) === last));
         job.timing.finishedAt ??= Date.now();
+        await waitForResultWrite(job);
+        if (!sameJob(job)) throw new Error('重写已取消或聊天已变化');
         if (job.inplace) await commitInplace(job, last);
         else await collapse(job, last);
         job.completed = true;
@@ -630,6 +657,7 @@ ${quickText}`)
             setStatus('已停止，重写稿已保留，收尾未完成；请保留正文并刷新恢复');
             globalThis.toastr?.warning(status);
         } else if (!job.settled) {
+            await waitForResultWrite(job);
             const restored = await (job.inplace ? restoreInplace(job) : restore(job)).catch(cleanupError => { console.error('[Auto Rewrite] Cleanup', cleanupError); return false; });
             if (installed && chatKey() === job.key) {
                 setStatus(restored ? job.cancelled ? '重写已取消，原稿已恢复' : '重写未完成，原稿已保留' : '聊天已变化，保留记录供检查，未覆盖新内容');
@@ -681,6 +709,8 @@ export function enable() {
         onSkipPreSave: value => {
             settings().skipPreSave = value;
             getContext().saveSettingsDebounced();
+            ui?.refresh();
+            queue();
         },
         onAuto: value => {
             settings().auto = value; getContext().saveSettingsDebounced();
@@ -725,9 +755,15 @@ export function enable() {
             return;
         }
         clearPending();
+        resetStreamWatch();
         cycle = { id: ++sequence, key: chatKey(), attempted: false,
             eligible: [undefined, 'normal', 'regenerate', 'swipe'].includes(type) && isSingleChat(getContext()) };
         ui?.refresh();
+    });
+    if (events.STREAM_TOKEN_RECEIVED) subscribe(events.STREAM_TOKEN_RECEIVED, () => {
+        if (running || !cycle?.eligible || cycle.attempted) return;
+        const ctx = getContext();
+        if (fastMode(ctx) && ctx.streamingProcessor) observeStream(ctx.streamingProcessor, cycle.key);
     });
     subscribe(events.MESSAGE_RECEIVED, (id, type) => {
         if (running?.generating && !running.generationFinished && !running.stopRequested
@@ -771,6 +807,7 @@ export function enable() {
         // Tavern Helper emits this shared event for its own requests, including
         // MVU extra analysis. Only a native chat stop should cancel the rewrite.
         if (typeof generationId === 'string' && generationId) return;
+        resetStreamWatch();
         clearPending(); cycle = null;
         const job = running;
         if (job && !job.cancelled) {
@@ -784,7 +821,11 @@ export function enable() {
                     if (job.inplace) rememberStoppedInplace(job);
                     else rememberStoppedFallback(job);
                     clearInplacePrompts(job);
-                    void getContext().saveChat().catch(error => console.error('[Auto Rewrite] Save stopped draft', error));
+                    // If a previous save still owns the writer, the normal
+                    // commit below will persist the stopped draft once it clears.
+                    if (!job.skipPreSave || !core.isChatSaving) {
+                        void getContext().saveChat().catch(error => console.error('[Auto Rewrite] Save stopped draft', error));
+                    }
                 }
             } else job.cancelled = true;
         }
@@ -793,6 +834,7 @@ export function enable() {
     });
     for (const type of [events.CHAT_CHANGED, events.MAIN_API_CHANGED, events.OAI_PRESET_CHANGED_BEFORE,
         events.CONNECTION_PROFILE_LOADED]) subscribe(type, () => {
+        resetStreamWatch();
         clearPending(); cycle = null;
         if (running) { running.cancelled = true; running.timing.finishedAt ??= Date.now(); }
         setStatus('上下文已切换，等待下一次生成');
@@ -822,6 +864,7 @@ function resumeBackgroundWork() {
 
 export function disable() {
     installed = false;
+    resetStreamWatch();
     clearPending(); cycle = null;
     scheduler?.dispose(); scheduler = null;
     disposeBackgroundDelays();

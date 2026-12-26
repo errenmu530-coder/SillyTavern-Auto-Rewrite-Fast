@@ -3,14 +3,14 @@ import { getContext } from '../../../extensions.js';
 import { SWIPE_STATE } from '../../../constants.js';
 import { hasPendingFileAttachment } from '../../../chats.js';
 import { getRegexedString, regex_placement } from '../../regex/engine.js';
-import { createRewriteUI } from './ui.js?v=3.5.1-fast.3';
-import { createModelRouting } from './model-routing.js';
+import { createRewriteUI } from './ui.js?v=3.5.1-fast.4';
+import { createModelRouting } from './model-routing.js?v=3.5.1-fast.4';
 import { normalizeEntry, ensureFeedbackLibrary, composedFeedback, rebindCharacter } from './feedback-library.js';
 import { backgroundDelay, createBackgroundScheduler, disposeBackgroundDelays } from './background-scheduler.js';
 import { observeStream, releaseFinishedStream, resetStreamWatch } from './stream-save.js';
 import { mvuBusy, mvuFeedback, prepareMvu, resetMvuFeedback, finishMvu, syncMvuChat, waitMvuWindow } from './mvu-compat.js';
 import { canRewriteInplace, prepareInplace, generateInplace, waitForNativeGeneration, commitInplace, restoreInplace,
-    recoverInplace, ownsInplace, updateInplacePrompts, clearInplacePrompts, getInplaceReply, rememberStoppedInplace } from './inplace-rewrite.js?v=3.5.1-fast.3';
+    recoverInplace, ownsInplace, updateInplacePrompts, clearInplacePrompts, getInplaceReply, rememberStoppedInplace } from './inplace-rewrite.js?v=3.5.1-fast.4';
 import { REVISION, TEMP, remember, collapse, restore, recover, markStaging, liveReply, showStaging, versionLink, jumpVersion, ownsTail, rememberStoppedFallback } from './revisions.js';
 
 const KEY = 'rewrite_writer';
@@ -611,7 +611,10 @@ ${quickText}`)
         }
         // Keep the native event/tool pipeline. CC uses the real swipe handler;
         // older/non-CC installations retain the ordinary-turn fallback.
-        job.route = routing.acquire({ ...settings() }, () => sameJob(job) && job.generating && !mvuBusy());
+        job.route = await routing.acquire({ ...settings() },
+            () => sameJob(job) && job.generating && !job.generationFinished && !job.stopRequested && !mvuBusy(),
+            job.inplace ? 'swipe' : 'normal');
+        if (!sameJob(job) || job.stopRequested) throw new Error('重写已取消或聊天已变化');
         job.networkLabelAtStart = document.querySelector('#generation_network_status > [role="status"]');
         job.generating = true;
         setStatus(`${automatic ? '正在自动重写' : '正在重写'} · ${job.route.label}`);
@@ -627,6 +630,7 @@ ${quickText}`)
             if (!job.stopRequested || !job.stoppedDraft || !sameJob(job)) throw error;
         } finally {
             job.generationFinished = true;
+            job.route.release();
         }
         if (job.stopRequested && job.stoppedDraft) last = job.stoppedDraft;
         if (!sameJob(job)) throw new Error('重写已取消或聊天已变化');
@@ -654,6 +658,7 @@ ${quickText}`)
                 : '重写稿已保留；未收到新的 MVU 变量快照，已暂沿用本轮初始变量，如需更新请手动重新解析变量。');
         }
     } catch (error) {
+        job.route?.release();
         job.timing.finishedAt ??= Date.now();
         if (!job.settled && job.stopRequested && job.stoppedDraft && sameJob(job)) {
             // Keep the stopped reply and its recovery receipt if a save/listener
@@ -673,8 +678,8 @@ ${quickText}`)
         }
         if (!job.cancelled) console.error('[Auto Rewrite]', error);
     } finally {
-        clearInplacePrompts(job);
         job.route?.release();
+        clearInplacePrompts(job);
         job.notice?.finish(Boolean(job.completed && !job.cancelled && !job.stopRequested));
         showStaging();
         if (running === job) running = null;
@@ -750,12 +755,21 @@ export function enable() {
                 if (rootSwipe || toolContinuation) {
                     running.replyReceived = false;
                     running.nativeStarted = true;
+                    running.route?.expect?.(type);
                     updateInplacePrompts(running, type);
                     return;
                 }
             }
+            if (!running.inplace && running.generating && type === 'normal' && options?.automatic_trigger) {
+                running.route?.expect?.(type);
+            }
             // Another extension started a request while feedback events were firing.
-            if (!running.generating || !options?.automatic_trigger) { running.cancelled = true; running.timing.finishedAt ??= Date.now(); setStatus('已由其他生成流程接管'); }
+            if (!running.generating || !options?.automatic_trigger) {
+                running.cancelled = true;
+                running.route?.release();
+                running.timing.finishedAt ??= Date.now();
+                setStatus('已由其他生成流程接管');
+            }
             return;
         }
         clearPending();
@@ -814,6 +828,7 @@ export function enable() {
         resetStreamWatch();
         clearPending(); cycle = null;
         const job = running;
+        job?.route?.release();
         if (job && !job.cancelled) {
             const draft = stoppedReply(job);
             job.timing.finishedAt ??= Date.now();
@@ -840,7 +855,7 @@ export function enable() {
         events.CONNECTION_PROFILE_LOADED]) subscribe(type, () => {
         resetStreamWatch();
         clearPending(); cycle = null;
-        if (running) { running.cancelled = true; running.timing.finishedAt ??= Date.now(); }
+        if (running) { running.cancelled = true; running.route?.release(); running.timing.finishedAt ??= Date.now(); }
         setStatus('上下文已切换，等待下一次生成');
         ui?.sync();
         void recoverInterrupted();
@@ -850,7 +865,10 @@ export function enable() {
         events.CHARACTER_MESSAGE_RENDERED, events.MORE_MESSAGES_LOADED]) subscribe(type, () => ui?.refresh());
     subscribe(events.MESSAGE_SENT, id => {
         if (running && getContext().chat[Number(id)] !== running.feedback) {
-            running.cancelled = true; running.timing.finishedAt ??= Date.now(); showStaging();
+            running.cancelled = true;
+            running.route?.release();
+            running.timing.finishedAt ??= Date.now();
+            showStaging();
         }
     });
     $(document).on('input.autoRewriteComposer change.autoRewriteComposer', '#send_textarea, #file_form_input', () => ui?.refresh());
@@ -868,6 +886,7 @@ function resumeBackgroundWork() {
 
 export function disable() {
     installed = false;
+    running?.route?.release();
     resetStreamWatch();
     clearPending(); cycle = null;
     scheduler?.dispose(); scheduler = null;

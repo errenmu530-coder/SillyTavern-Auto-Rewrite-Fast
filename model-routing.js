@@ -1,11 +1,14 @@
 import { getContext } from '../../../extensions.js';
 import { getPresetManager } from '../../../preset-manager.js';
 import { CONNECT_API_MAP } from '../../../slash-commands.js';
+import * as openAI from '../../../openai.js';
 import { getChatCompletionModel, model_list, proxies, settingsToUpdate } from '../../../openai.js';
 
 // Only connection fields are borrowed. Prompts, post-processing, tools, regex,
 // sampling and the selected writing preset remain owned by the current chat.
+const SOURCE = 'chat_completion_source';
 const CONNECTION_FIELDS = new Set([
+    SOURCE,
     ...Object.entries(settingsToUpdate).filter(([key, value]) => value[3]
         && !['group_models', 'sort_models', 'custom_prompt_post_processing'].includes(key)).map(([, value]) => value[1]),
     'reverse_proxy', 'proxy_password', 'vertexai_auth_mode', 'vertexai_region',
@@ -30,6 +33,48 @@ function catalogKey(target) {
         s.vertexai_region, s.azure_base_url, s.azure_deployment_name, target.secretId,
         s.siliconflow_endpoint, s.minimax_endpoint, s.workers_ai_account_id,
         s.zai_endpoint, s.pollinations_endpoint]);
+}
+
+// In TT the response decoder reads the final payload. Keep the main connection
+// untouched for OpenAI-compatible custom -> Vertex Gemini. Other transports
+// may need provider-specific prompt assembly, proxy confirmation or decoding.
+function canRouteVertex(ctx, live, target) {
+    return Boolean(globalThis.__TAURITAVERN_HOST__)
+        && live[SOURCE] === 'custom' && live.custom_api_format === 'openai_compat'
+        && target.source === 'vertexai' && /^gemini-/i.test(target.model)
+        && !target.settings.reverse_proxy && !(live.n > 1)
+        && ctx.eventTypes.GENERATE_AFTER_DATA && ctx.eventTypes.CHAT_COMPLETION_SETTINGS_READY
+        && typeof openAI.createGenerationParameters === 'function'
+        && typeof openAI.applyAdditionalParametersToRequest === 'function';
+}
+
+async function vertexPatch(target, type) {
+    // Resolve the provider's parameters before generation. Event emitters may
+    // swallow listener errors, so a failed setup must abort here, before send.
+    const { generate_data: params } = await openAI.createGenerationParameters(
+        target.settings, target.model, type, [], { toolData: null, allowToolCalls: false });
+    if (params?.[SOURCE] !== target.source || params.model !== target.model || params.reverse_proxy) {
+        throw new Error('无法安全构建 Vertex 重写请求');
+    }
+    // Keep native messages, tools, streaming, samplers and extension payloads.
+    // Headers and body overrides are per provider, even when named custom_*.
+    const fields = [SOURCE, 'model', 'vertexai_auth_mode', 'vertexai_region', 'vertexai_express_project_id',
+        'custom_include_headers', 'custom_include_body', 'custom_exclude_body', 'top_k', 'use_sysprompt',
+        'reasoning_effort', 'stop'];
+    return data => {
+        for (const key of ['custom_url', 'custom_api_format', 'custom_claude_prompt_caching',
+            'custom_openai_responses_websocket', 'reverse_proxy', 'proxy_password', 'secret_id',
+            'logit_bias', 'logprobs', 'top_logprobs']) delete data[key];
+        for (const key of fields) {
+            if (Object.hasOwn(params, key)) data[key] = params[key];
+            else delete data[key];
+        }
+    };
+}
+
+function cleanup(action) {
+    try { action(); }
+    catch (error) { console.error('[Auto Rewrite] Connection cleanup', error); }
 }
 
 export function createModelRouting() {
@@ -219,48 +264,93 @@ export function createModelRouting() {
         return suggestions(target);
     }
 
-    function acquire(selection, acceptsRequest) {
+    async function acquire(selection, acceptsRequest, type) {
         if (!selection.profileId && !selection.model?.trim()) return { release() {}, label: '当前 API / 当前模型' };
-        if (getContext().mainApi !== 'openai') throw new Error('选择重写模型需要使用聊天补全 API');
+        const ctx = getContext();
+        if (ctx.mainApi !== 'openai') throw new Error('选择重写模型需要使用聊天补全 API');
         if (active) throw new Error('上一轮模型切换尚未结束');
         const target = targetFor(selection);
         if (!target.model) throw new Error('请为所选 API 配置填写模型型号');
-        const ctx = getContext();
         const live = ctx.chatCompletionSettings;
         const before = structuredClone(live);
         const applied = new Map();
-        for (const field of CONNECTION_FIELDS) {
-            if (!Object.hasOwn(target.settings, field)) continue;
-            const value = target.settings[field];
-            if (JSON.stringify(value) !== JSON.stringify(live[field])) {
-                live[field] = structuredClone(value);
-                applied.set(field, structuredClone(value));
-            }
-        }
-        const event = ctx.eventTypes.CHAT_COMPLETION_SETTINGS_READY;
-        const injectSecret = data => {
-            if (!acceptsRequest() || data.chat_completion_source !== target.source) return;
-            if (target.secretId) data.secret_id = target.secretId;
-            // Request-local hint for hosts that support terminal custom SSE chunks.
-            if (target.source === 'custom') data[Symbol.for('st.auto-rewrite.custom-stream')] = true;
-        };
-        if (event) ctx.eventSource.on(event, injectSecret);
+        const removers = [];
+        const selector = document.getElementById('chat_completion_source');
+        const previousOption = before[SOURCE] === 'custom' && selector?.value.startsWith('custom_')
+            ? selector.value : before[SOURCE];
+        let released = false, ready = false, expected, assembly;
         active = { before };
-        let released = false;
-        return { label: `${target.label} / ${target.model}`, release() {
+
+        function listen(event, fn, first = false) {
+            // Even a partially successful registration can throw.
+            removers.push(() => ctx.eventSource.removeListener(event, fn));
+            if (first && ctx.eventSource.makeFirst) ctx.eventSource.makeFirst(event, fn);
+            else ctx.eventSource.on(event, fn);
+        }
+
+        function release() {
             if (released) return;
             released = true;
-            if (event) ctx.eventSource.removeListener(event, injectSecret);
-            // Preserve fields explicitly changed by the user while generation ran.
-            for (const [field, value] of applied) {
-                if (JSON.stringify(live[field]) !== JSON.stringify(value)) continue;
+            for (const remove of removers) cleanup(remove);
+            for (const [field, value] of applied) cleanup(() => {
+                // The borrowed source is never a user's main-connection choice.
+                // Preserve independent edits to other fields after setup.
+                if (ready && field !== SOURCE && JSON.stringify(live[field]) !== JSON.stringify(value)) return;
                 if (Object.hasOwn(before, field)) live[field] = before[field];
                 else delete live[field];
-            }
+            });
             active = null;
-            // Also repair any normal settings autosave that happened mid-generation.
-            getContext().saveSettingsDebounced();
-        } };
+            if (applied.has(SOURCE)) cleanup(() => {
+                const control = document.getElementById('chat_completion_source');
+                // Preserve TT's custom protocol aliases. A change event would
+                // reload the provider and change the user's other settings.
+                if (control && [...control.options].some(o => o.value === previousOption)) control.value = previousOption;
+            });
+            if (applied.size) cleanup(() => ctx.saveSettingsDebounced());
+        }
+
+        try {
+            const patch = canRouteVertex(ctx, live, target) ? await vertexPatch(target, type) : null;
+            if (patch) {
+                listen(ctx.eventTypes.GENERATE_AFTER_DATA, (data, dryRun) => {
+                    if (!released && expected && !dryRun && acceptsRequest()) assembly = data;
+                });
+            }
+            const event = ctx.eventTypes.CHAT_COMPLETION_SETTINGS_READY;
+            if (event) listen(event, data => {
+                if (released || !ready || !expected || data?.type !== expected || !acceptsRequest()) return;
+                if (patch) {
+                    // Native TT filters the prompt array but retains its message
+                    // objects. Ignore unrelated direct requests of the same type.
+                    const prompt = assembly?.prompt?.filter(m => m && typeof m === 'object');
+                    if (!prompt?.length || prompt.length !== data.messages?.length
+                        || !prompt.every((m, i) => data.messages[i] === m)) return;
+                    patch(data);
+                } else if (data.chat_completion_source !== target.source) return;
+                expected = assembly = undefined;
+                if (target.secretId) data.secret_id = target.secretId;
+                if (target.source === 'custom') data[Symbol.for('st.auto-rewrite.custom-stream')] = true;
+            }, Boolean(patch));
+            if (!patch) {
+                for (const field of CONNECTION_FIELDS) {
+                    if (!Object.hasOwn(target.settings, field)) continue;
+                    const value = target.settings[field];
+                    if (JSON.stringify(value) === JSON.stringify(live[field])) continue;
+                    // Journal before assignment, including setters that mutate then throw.
+                    applied.set(field, value);
+                    live[field] = structuredClone(value);
+                }
+                if (applied.has(SOURCE) && selector && [...selector.options].some(o => o.value === target.source)) {
+                    selector.value = target.source;
+                }
+            }
+            ready = true;
+            return { label: `${target.label} / ${target.model}`, release,
+                expect(nextType) { expected = nextType; assembly = undefined; } };
+        } catch (error) {
+            release();
+            throw error;
+        }
     }
 
     return { describe, refreshModels, acquire, setMainProfile, setMainModel };

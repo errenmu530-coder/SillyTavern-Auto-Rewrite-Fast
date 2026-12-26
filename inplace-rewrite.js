@@ -160,14 +160,29 @@ export async function prepareInplace(job, feedback, { skipPreSave = false } = {}
     if (!skipPreSave) await ctx.saveChat();
 }
 
+// ST owns the generation and sends the request after its async setup. A direct
+// await can attach this extension to ST's async sender stack, which 双马尾 5.6.24
+// treats as an extension's own API call. Observe completion through separate
+// callbacks for these two native story paths only. Passing resolve/reject
+// directly can re-link the async stacks in V8. Do not defer the actual start.
+export function waitForNativeGeneration(completion) {
+    return new Promise((resolve, reject) => {
+        Promise.resolve(completion).then(() => resolve(), error => reject(error));
+    });
+}
+
 export async function generateInplace(job) {
     job.awaitingNativeSwipe = true;
     // Use the arrow handler itself: it owns the new slot, busy state, streaming,
     // stop button and ordinary receive/swipe events on the existing message ID.
-    await getContext().swipe.to(null, SWIPE_DIRECTION.RIGHT,
-        { source: SWIPE_SOURCE.SWIPE_PICKER, forceMesId: job.index,
-            forceSwipeId: job.targetSwipe, forceDuration: 0 });
-    job.awaitingNativeSwipe = false;
+    try {
+        const completion = getContext().swipe.to(null, SWIPE_DIRECTION.RIGHT,
+            { source: SWIPE_SOURCE.SWIPE_PICKER, forceMesId: job.index,
+                forceSwipeId: job.targetSwipe, forceDuration: 0 });
+        await waitForNativeGeneration(completion);
+    } finally {
+        job.awaitingNativeSwipe = false;
+    }
     if (!job.nativeStarted || !ownsInplace(job)) throw new Error('原楼重写未开始或聊天已变化；请确认末页右箭头设为生成新版本');
     const result = getInplaceReply(job);
     if (result) return result;

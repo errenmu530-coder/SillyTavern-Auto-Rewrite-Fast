@@ -3,14 +3,14 @@ import { getContext } from '../../../extensions.js';
 import { SWIPE_STATE } from '../../../constants.js';
 import { hasPendingFileAttachment } from '../../../chats.js';
 import { getRegexedString, regex_placement } from '../../regex/engine.js';
-import { createRewriteUI } from './ui.js?v=3.5.1-fast.2';
+import { createRewriteUI } from './ui.js?v=3.5.1-fast.3';
 import { createModelRouting } from './model-routing.js';
 import { normalizeEntry, ensureFeedbackLibrary, composedFeedback, rebindCharacter } from './feedback-library.js';
 import { backgroundDelay, createBackgroundScheduler, disposeBackgroundDelays } from './background-scheduler.js';
 import { observeStream, releaseFinishedStream, resetStreamWatch } from './stream-save.js';
 import { mvuBusy, mvuFeedback, prepareMvu, resetMvuFeedback, finishMvu, syncMvuChat, waitMvuWindow } from './mvu-compat.js';
-import { canRewriteInplace, prepareInplace, generateInplace, commitInplace, restoreInplace,
-    recoverInplace, ownsInplace, updateInplacePrompts, clearInplacePrompts, getInplaceReply, rememberStoppedInplace } from './inplace-rewrite.js';
+import { canRewriteInplace, prepareInplace, generateInplace, waitForNativeGeneration, commitInplace, restoreInplace,
+    recoverInplace, ownsInplace, updateInplacePrompts, clearInplacePrompts, getInplaceReply, rememberStoppedInplace } from './inplace-rewrite.js?v=3.5.1-fast.3';
 import { REVISION, TEMP, remember, collapse, restore, recover, markStaging, liveReply, showStaging, versionLink, jumpVersion, ownsTail, rememberStoppedFallback } from './revisions.js';
 
 const KEY = 'rewrite_writer';
@@ -618,7 +618,11 @@ ${quickText}`)
         let last;
         try {
             if (job.inplace) last = await generateInplace(job);
-            else { await getContext().generate('normal', { automatic_trigger: true }); last = getContext().chat.at(-1); }
+            else {
+                const completion = getContext().generate('normal', { automatic_trigger: true });
+                await waitForNativeGeneration(completion);
+                last = getContext().chat.at(-1);
+            }
         } catch (error) {
             if (!job.stopRequested || !job.stoppedDraft || !sameJob(job)) throw error;
         } finally {

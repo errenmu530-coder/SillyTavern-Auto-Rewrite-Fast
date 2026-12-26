@@ -566,7 +566,7 @@ export function createRewriteUI({ getSettings, getView, onVersions, getRouting, 
         dialog.setAttribute('aria-label', '正文重写设置');
         const heading = document.createElement('div');
         heading.className = 'auto-rewrite-dialog-heading';
-        heading.innerHTML = '<div><h3>重写设置 · 快速版 2</h3></div><button type="button" class="auto-rewrite-icon-button" aria-label="关闭设置"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button>';
+        heading.innerHTML = '<div><h3>重写设置 · 快速版 3</h3></div><button type="button" class="auto-rewrite-icon-button" aria-label="关闭设置"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button>';
         const form = controls();
         const activeDialog = dialog;
         let backdropPressed = false;

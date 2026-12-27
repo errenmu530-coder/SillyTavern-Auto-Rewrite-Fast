@@ -14,7 +14,9 @@ export function mvuBusy() {
 export async function waitMvuWindow(readyAt, isCurrent) {
     // MVU drops receive events inside its 3-second leading-only throttle. Wait
     // before starting the second request so even a cached/short reply is parsed.
+    const limit = Date.now() + 120000;
     while (Date.now() < readyAt || mvuBusy()) {
+        if (Date.now() >= limit) throw Error('MVU 等待超时，本次未发出重写请求');
         if (!isCurrent()) throw new Error('重写已取消或聊天已变化');
         await backgroundDelay(100);
     }
@@ -111,7 +113,15 @@ export async function finishMvu(job, result, isCurrent) {
     if (preserveStopped()) return;
     // Native generation awaits receive/render listeners. Also wait for MVU versions
     // that keep their extra-model request running outside the native generation.
+    const limit = Date.now() + 120000;
     while (mvuBusy()) {
+        if (Date.now() >= limit) {
+            if (!isCurrent()) throw Error('重写已取消或聊天已变化');
+            job.mvuPending = true;
+            if (!isMvuData(activeData(result))) replaceFields(slot(result), job.mvu.baseline);
+            console.warn('[Auto Rewrite 5] MVU 超时，保留重写稿，变量待核对');
+            return;
+        }
         if (preserveStopped()) return;
         if (!isCurrent()) throw new Error('重写已取消或聊天已变化');
         await backgroundDelay(100);
@@ -129,7 +139,11 @@ export async function finishMvu(job, result, isCurrent) {
         // miss inline parsing; try its public parser with the same baseline.
         if (globalThis.Mvu?.parseMessage && /<UpdateVariable\b|<JSONPatch\b|_\.(?:set|add|assign|insert|remove|delete)\s*\(/i.test(result.mes)) {
             try {
-                const data = await globalThis.Mvu.parseMessage(result.mes, structuredClone(job.mvu.baseline));
+                let timer, data;
+                try {
+                    data = await Promise.race([globalThis.Mvu.parseMessage(result.mes, structuredClone(job.mvu.baseline)),
+                        new Promise(resolve => { timer = setTimeout(resolve, 30000); })]);
+                } finally { clearTimeout(timer); }
                 if (!isCurrent()) throw new Error('重写已取消或聊天已变化');
                 if (isMvuData(data)) {
                     replaceFields(slot(result), pick(data));

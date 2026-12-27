@@ -1833,3 +1833,19 @@ button.auto-rewrite-select-btn:not(:disabled):active { transform: scale(.985); }
 @container (max-width: 360px) {
     .auto-rewrite-preset-grid { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* 3.5.1-fast.5 */
+.auto-rewrite-dialog .ar5-guard {
+    flex: none; padding: 10px 12px; border: 1px solid rgba(181,163,250,.32);
+    border-radius: 12px; background: rgba(181,163,250,.05); font-size: 14px;
+}
+.ar5-guard summary { cursor: pointer; font-weight: 600; }
+.ar5-guard > div { display: flex; flex-wrap: wrap; gap: 6px; }
+.ar5-guard p { line-height: 1.55; margin: 8px 0; }
+.ar5-guard pre, .ar5-guard textarea {
+    display: block; box-sizing: border-box; font-size: 12px; line-height: 1.6;
+    width: 100%; max-height: 180px; overflow: auto; white-space: pre-wrap;
+    padding: 6px; border-radius: 8px; background: rgba(0,0,0,.16);
+}
+.ar5-guard textarea[hidden] { display:none; }
+.ar5-guard button:disabled { opacity: .4; }

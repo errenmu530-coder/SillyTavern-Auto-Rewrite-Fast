@@ -242,7 +242,7 @@ function setDropdownButton(btn, items, value) {
     btn.dataset.value = value;
 }
 
-export function createRewriteUI({ getSettings, getView, onVersions, getRouting, onRoute, onRefreshModels, onMainProfile, onMainModel, onRefreshMainModels, onAuto, onSkipPreSave, onQuickChange, onLibraryChange, onRewrite, onJump, onMutation }) {
+export function createRewriteUI({ guard, getSettings, getView, onVersions, getRouting, onRoute, onRefreshModels, onMainProfile, onMainModel, onRefreshMainModels, onAuto, onSkipPreSave, onQuickChange, onLibraryChange, onRewrite, onJump, onMutation }) {
     let settingsLauncher, settingsEntry, bar, dialog, observer, chatResizeObserver, frame, poll, clock, shown, wasBusy = false;
     const ensureBarVisible = (forceBottom = false) => {
         if (!bar?.isConnected || bar.hidden) return;
@@ -317,6 +317,16 @@ export function createRewriteUI({ getSettings, getView, onVersions, getRouting, 
         root.dataset.formId = String(seq);
         root.innerHTML = `<label class="auto-rewrite-setting-toggle"><span><b>首轮完成后自动重写</b></span><input type="checkbox" data-auto></label>
             <label class="auto-rewrite-setting-toggle"><span><b>跳过重写前保存</b><small>不等已有保存，先生成再写入。中途刷新可能丢稿。</small></span><input type="checkbox" data-skip-pre-save></label>
+            <details class="ar5-guard" data-guard>
+                <summary>收尾诊断与保稿</summary>
+                <p data-phase></p>
+                <div><button type="button" data-copy-text>复制正文</button>
+                <button type="button" data-export-log>复制诊断</button>
+                <button type="button" data-rescue>保存并刷新</button></div>
+                <p data-help></p>
+                <textarea readonly hidden data-copy-fallback aria-label="长按复制"></textarea>
+                <pre data-history></pre>
+            </details>
             <section class="auto-rewrite-preset-card" aria-label="写作预设">
                 <h4>写作预设</h4>
                 <div class="auto-rewrite-preset-grid">
@@ -356,6 +366,25 @@ export function createRewriteUI({ getSettings, getView, onVersions, getRouting, 
             sync();
         });
         root.querySelector('[data-feedback-library-placeholder]').replaceWith(library.summary());
+        const copy = async text => {
+            if (!text) return;
+            const field = root.querySelector('[data-copy-fallback]');
+            try {
+                await navigator.clipboard.writeText(text);
+                field.hidden = true; field.value = '';
+                globalThis.toastr?.info('已复制');
+            } catch {
+                field.value = text; field.hidden = false; field.focus(); field.select();
+            }
+        };
+        root.querySelector('[data-guard]').addEventListener('toggle', refresh);
+        root.querySelector('[data-copy-text]').addEventListener('click', () => copy(guard.copy()));
+        root.querySelector('[data-export-log]').addEventListener('click', () => copy(JSON.stringify(guard.history(), null, 2)));
+        root.querySelector('[data-rescue]').addEventListener('click', async () => {
+            if (!guard.state()?.canReload) return;
+            await guard.rescue();
+            refresh();
+        });
 
         const openBtnMenu = (btn, onPick, box = btn, opts = {}) => {
             if (btn.disabled) return;
@@ -566,7 +595,7 @@ export function createRewriteUI({ getSettings, getView, onVersions, getRouting, 
         dialog.setAttribute('aria-label', '正文重写设置');
         const heading = document.createElement('div');
         heading.className = 'auto-rewrite-dialog-heading';
-        heading.innerHTML = '<div><h3>重写设置 · 快速版 4</h3></div><button type="button" class="auto-rewrite-icon-button" aria-label="关闭设置"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button>';
+        heading.innerHTML = '<div><h3>重写设置 · 快速版 5</h3></div><button type="button" class="auto-rewrite-icon-button" aria-label="关闭设置"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button>';
         const form = controls();
         const activeDialog = dialog;
         let backdropPressed = false;
@@ -616,6 +645,7 @@ export function createRewriteUI({ getSettings, getView, onVersions, getRouting, 
             <button type="button" data-jump><i class="fa-solid fa-clock-rotate-left" aria-hidden="true"></i><span>查看原稿</span></button>
         </div>
         <div class="auto-rewrite-buttons">
+            <button type="button" hidden data-diagnose>诊断</button>
             <label class="auto-rewrite-quick-toggle" title="生成结束后自动重写一次"><input type="checkbox" role="switch" aria-label="自动重写" data-auto><span>自动重写</span></label>
             <button type="button" class="auto-rewrite-icon-button" data-settings title="重写设置" aria-label="重写设置" aria-haspopup="dialog"><i class="fa-solid fa-sliders" aria-hidden="true"></i></button>
         </div></div>
@@ -663,6 +693,11 @@ export function createRewriteUI({ getSettings, getView, onVersions, getRouting, 
         });
         root.querySelector('[data-auto]').addEventListener('change', event => { onAuto(event.target.checked); sync(); refresh(); });
         root.querySelector('[data-settings]').addEventListener('click', openSettings);
+        root.querySelector('[data-diagnose]').addEventListener('click', () => {
+            openSettings();
+            const panel = dialog?.querySelector('[data-guard]');
+            if (panel) { panel.open = true; refresh(); panel.scrollIntoView({ block:'nearest' }); }
+        });
         return root;
     };
     function render() {
@@ -673,6 +708,20 @@ export function createRewriteUI({ getSettings, getView, onVersions, getRouting, 
         for (const root of forms) {
             const node = root.querySelector('[data-status]');
             if (node.textContent !== view.status) node.textContent = view.status;
+            const panel = root.querySelector('[data-guard]');
+            if (panel?.open) {
+                const f = view.finish;
+                panel.querySelector('[data-phase]').textContent = f ? f.label + ' · 已等 ' + f.seconds + ' 秒' : view.blocker || view.status;
+                panel.querySelector('[data-copy-text]').disabled = !f;
+                panel.querySelector('[data-rescue]').disabled = !f?.canReload;
+                panel.querySelector('[data-help]').textContent = f
+                    ? '正文稳定且没有写入冲突时，收稿 30 秒后可手动保存并刷新。90 秒后尝试自动保稿。MVU 仍在解析时，手动刷新需等 180 秒。刷新会中断未完成的回调，建议先复制正文，回来后检查变量。'
+                    : '最近 48 条状态仅保存在本页。诊断不含正文和 API 密钥。';
+                const history = panel.querySelector('[data-history]');
+                const lines = guard.history().reverse().map(r => r.time + '  #' + r.floor + '.' + r.swipe + ' ' + r.turn + ' ' + r.stage
+                    + '\n流 ' + r.stream + ' · 发送 ' + Number(r.send) + ' · 写入 ' + Number(r.saving) + ' · MVU ' + Number(r.mvu)).join('\n');
+                if (history.textContent !== lines) history.textContent = lines;
+            }
         }
         const host = view.reply && document.querySelector(`#chat > .mes[mesid="${view.reply.index}"]`);
         if (bar?.parentElement && bar.parentElement !== host) {
@@ -707,6 +756,7 @@ export function createRewriteUI({ getSettings, getView, onVersions, getRouting, 
         }
 
         const button = bar.querySelector('[data-rewrite]');
+        bar.querySelector('[data-diagnose]').hidden = !view.finish?.slow;
         button.hidden = view.busy;
         button.disabled = view.busy || view.waiting || !view.canRewrite;
         button.querySelector('span').textContent = view.link ? '再写一版' : '重写正文';
@@ -727,7 +777,7 @@ export function createRewriteUI({ getSettings, getView, onVersions, getRouting, 
         }
         const networkPhase = networkLabel?.textContent;
         const phase = networkPhase === '请求已发出，等待上游响应' ? '等待模型响应' : networkPhase;
-        const caption = view.busy
+        const caption = view.finish ? view.finish.label : view.busy
             ? phase ? `重写 · ${phase}` : view.receiving ? (view.parallelSave ? '正在重写 · 上一笔仍在保存' : '正在重写') : view.status
             : view.waiting
                 ? (view.waitingReason === '正在保存聊天' ? '等待保存完成，随后自动重写…' : view.waitingReason + '，随后重写…')
@@ -736,7 +786,7 @@ export function createRewriteUI({ getSettings, getView, onVersions, getRouting, 
         meta.hidden = !caption;
         meta.dataset.passive = String(!view.busy && !view.waiting && !view.blocker && !view.stopped);
         const indicator = meta.querySelector('.auto-rewrite-indicator');
-        indicator.hidden = (!view.busy && !view.waiting) || view.cancelled || view.stopping;
+        indicator.hidden = view.finish?.saved || (!view.busy && !view.waiting) || view.cancelled || view.stopping;
         const captionEl = meta.querySelector('[data-caption]');
         if (captionEl.textContent !== caption) captionEl.textContent = caption;
         const jump = bar.querySelector('[data-jump]');
@@ -785,8 +835,8 @@ export function createRewriteUI({ getSettings, getView, onVersions, getRouting, 
             : (view.waiting ? view.waitingReason + '，随后重写' : ((view.blocker && view.blocker !== '正在保存聊天') ? view.blocker : view.composerBusy ? '请先发送或清空输入框中的草稿与附件' : '按当前即时修改意见立即重写（Ctrl+Enter）'));
         const timing = view.timing;
         const time = bar.querySelector('[data-time]');
-        const elapsed = timing ? duration((timing.finishedAt ?? Date.now()) - timing.rewriteStartedAt) : '';
-        time.hidden = !view.busy || !elapsed;
+        const elapsed = view.finish?.saved ? '' : view.finish ? view.finish.seconds + '秒' : timing ? duration((timing.finishedAt ?? Date.now()) - timing.rewriteStartedAt) : '';
+        time.hidden = !elapsed || (!view.finish && !view.busy);
         if (time.textContent !== elapsed) time.textContent = elapsed;
         const route = getRouting();
         const rewriteText = route.error || `${route.label} · ${route.model || '默认模型'}`;

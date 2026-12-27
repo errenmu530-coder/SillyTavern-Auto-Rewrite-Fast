@@ -2,8 +2,8 @@ import * as core from '../../../../script.js';
 import { getContext } from '../../../extensions.js';
 import { SWIPE_DIRECTION, SWIPE_SOURCE } from '../../../constants.js';
 import { getRegexedString, regex_placement } from '../../regex/engine.js';
-import { REVISION, keyOf } from './revisions.js';
-import { restoreMvu, commitMvu, mergeSwipeVariables, finishMvu, mvuTransaction } from './mvu-compat.js';
+import { REVISION, keyOf } from './revisions.js?v=3.5.1-fast.5';
+import { restoreMvu, commitMvu, mergeSwipeVariables, finishMvu, mvuTransaction } from './mvu-compat.js?v=3.5.1-fast.5';
 
 const TRANSACTION = 'auto_rewrite_inplace';
 const clone = value => structuredClone(value);
@@ -179,8 +179,10 @@ export async function generateInplace(job) {
         const completion = getContext().swipe.to(null, SWIPE_DIRECTION.RIGHT,
             { source: SWIPE_SOURCE.SWIPE_PICKER, forceMesId: job.index,
                 forceSwipeId: job.targetSwipe, forceDuration: 0 });
-        await waitForNativeGeneration(completion);
+        const idle = new Promise(resolve => { job.resolveIdle = resolve; });
+        await Promise.race([waitForNativeGeneration(completion), idle]);
     } finally {
+        job.resolveIdle = undefined;
         job.awaitingNativeSwipe = false;
     }
     if (!job.nativeStarted || !ownsInplace(job)) throw new Error('原楼重写未开始或聊天已变化；请确认末页右箭头设为生成新版本');
@@ -211,6 +213,16 @@ export function rememberStoppedInplace(job) {
     delete draft.extra?.[TRANSACTION];
     record.stopped = { draft, targetSwipe: job.targetSwipe, resultIndex: job.stoppedIndex,
         timing: clone(job.timing), automatic: job.automatic };
+}
+
+// Only bound notifications AFTER the first durable save. If a listener
+// stalls, don't run a second event or write on top of that listener.
+async function notifyAfterSave(ctx, event, index) {
+    let timer;
+    try {
+        await Promise.race([ctx.eventSource.emit(event, index),
+            new Promise((_, reject) => { timer = setTimeout(() => reject(Error('正文已保存，后续通知超时 ' + event)), 30000); })]);
+    } finally { clearTimeout(timer); }
 }
 
 export async function commitInplace(job, result) {
@@ -253,9 +265,10 @@ export async function commitInplace(job, result) {
     clearInplacePrompts(job);
     ctx.addOneMessage(job.source, { type: 'swipe', forceId: job.index, scroll: false });
     await ctx.saveChat();
-    await ctx.eventSource.emit(ctx.eventTypes.MESSAGE_UPDATED, job.index);
     if (keyOf(getContext()) !== job.key || ctx.chat[job.index] !== job.source) return;
-    await ctx.eventSource.emit(ctx.eventTypes.MESSAGE_SWIPED, job.index);
+    await notifyAfterSave(ctx, ctx.eventTypes.MESSAGE_UPDATED, job.index);
+    if (keyOf(getContext()) !== job.key || ctx.chat[job.index] !== job.source) return;
+    await notifyAfterSave(ctx, ctx.eventTypes.MESSAGE_SWIPED, job.index);
     if (keyOf(getContext()) !== job.key || ctx.chat[job.index] !== job.source) return;
     job.source.swipes[job.source.swipe_id] = job.source.mes;
     job.source.swipe_info[job.source.swipe_id] = info(job.source);
@@ -285,15 +298,74 @@ export async function restoreInplace(job) {
     return owned;
 }
 
+// The live swipe already contains the new text. Keep a small receipt on its
+// original sibling so a reload can tell it apart from an empty native slot.
+export function markProtected(job) {
+    if (!ownsInplace(job) || getInplaceReply(job) !== job.source) return false;
+    const source = job.source, from = job.attempt.swipeId, to = job.targetSwipe;
+    const entry = source.swipe_info?.[from]?.extra?.[TRANSACTION];
+    if (entry?.id !== job.id || source.swipe_id !== to || source.swipes[to] !== source.mes
+        || source.swipes[from] !== job.attempt.text || from === to) return false;
+    entry.protectedPair = { from, to, hash: fingerprint(source.mes), original: fingerprint(source.swipes[from]),
+        automatic: job.automatic, timing: { ...job.timing, finishedAt: job.receivedAt ?? Date.now() } };
+    return true;
+}
+
+async function recoverPair(ctx) {
+    const index = ctx.chat.length - 1, m = ctx.chat[index];
+    if (!usable(m) || !Array.isArray(m.swipe_info) || !Array.isArray(m.swipes)) return false;
+    const from = m.swipe_info.findIndex(e => e?.extra?.[TRANSACTION]?.protectedPair);
+    const record = m.swipe_info[from]?.extra?.[TRANSACTION];
+    const full = m.extra?.[TRANSACTION]
+        ?? m.swipe_info.find(e => e?.extra?.[TRANSACTION]?.draft)?.extra?.[TRANSACTION];
+    if (!record && (!full?.draft || m.swipe_id < full.swipeCount)) return false;
+    if (full?.stopped) return false;
+    // Older builds sometimes persisted both versions plus an undo record.
+    // Never restore the draft over a newly populated slot in that case.
+    const pair = record?.protectedPair;
+    const src = pair?.from ?? full.swipeId, to = pair?.to ?? full.swipeCount;
+    const tx = record ?? full;
+    if (!Number.isInteger(src) || src < 0 || !Number.isInteger(to) || src >= to ||
+        tx.index !== index || !tx.id || (full && full.id !== tx.id) ||
+        m.swipe_id !== to || m.swipes.length !== to + 1 || !m.swipes[src]?.trim?.() ||
+        m.swipes[to] !== m.mes || (pair ? (from !== src || pair.hash !== fingerprint(m.mes)
+            || pair.original !== fingerprint(m.swipes[src])) : m.swipes[src] !== full.draft.mes)) {
+        return pair || (full?.draft && m.swipe_id >= full.swipeCount && usable(m)) ? 'inspect' : false;
+    }
+    const copy = stripTransaction(clone(m));
+    copy.extra ??= {};
+    const prior = copy.swipe_info[src]?.extra?.[REVISION];
+    const root = prior?.originalHash ? copy.swipes.findIndex(v => fingerprint(v) === prior.originalHash) : -1;
+    const originalSwipe = root >= 0 && root < to ? root : src;
+    copy.extra[REVISION] = { id:tx.id, inplace:true, sourceSwipe:src, rewrittenSwipe:to, originalSwipe,
+        originalHash:fingerprint(copy.swipes[originalSwipe]), automatic:!!pair?.automatic,
+        timing:pair?.timing, mvuPending:!!(globalThis.Mvu || mvuTransaction(m)), recovered:true };
+    // Other extensions may store fields only on the swipe. Preserve those
+    // fields, with the current message winning conflicts after recovery.
+    const existing = copy.swipe_info[to] ?? {};
+    const restored = info(copy);
+    copy.swipe_info[to] = { ...existing, ...Object.fromEntries(
+        Object.entries(restored).filter(([, value]) => value !== undefined)),
+        extra: { ...existing.extra, ...restored.extra } };
+    Object.assign(m, copy);
+    await ctx.saveChat();
+    return 'pair';
+}
+
 export async function recoverInplace() {
     const ctx = getContext();
+    const kept = await recoverPair(ctx);
+    if (kept) return kept;
+    if (keyOf(ctx) !== keyOf(getContext())) return false;
     const index = ctx.chat.findIndex(m => m.extra?.[TRANSACTION]?.original || m.extra?.[TRANSACTION]?.draft);
+    if (index >= 0 && index !== ctx.chat.length - 1 && ctx.chat.slice(index + 1).some(m => m.is_user)) return 'inspect';
     if (index < 0) {
         // Silently prune stale transaction entries left inside swipe_info from
         // older failed swipes so bloated chats slim down automatically.
         let pruned = false;
         for (const message of ctx.chat) {
-            if (message?.extra?.[TRANSACTION] || !Array.isArray(message?.swipe_info)) continue;
+            if (message?.extra?.[TRANSACTION] || !Array.isArray(message?.swipe_info)
+                || message.swipe_info.some(e => e?.extra?.[TRANSACTION]?.protectedPair)) continue;
             for (const entry of message.swipe_info) {
                 if (entry?.extra && Object.hasOwn(entry.extra, TRANSACTION)) {
                     delete entry.extra[TRANSACTION];

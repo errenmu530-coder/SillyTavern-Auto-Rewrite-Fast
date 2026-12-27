@@ -1,8 +1,8 @@
 {
     "display_name": "正文重写 · 快速版",
     "author": "wujimol",
-    "version": "3.5.1-fast.4",
-    "description": "修复重写后主 API 来源残留。保留双马尾原生正文识别。默认跳过重写前额外保存，已有保存不再单独阻塞生成，可在设置中关闭。保留手动和自动重写、版本切换及完成后保存。",
+    "version": "3.5.1-fast.5",
+    "description": "跟踪首轮及重写收尾，支持超时保稿、诊断和保留双版本恢复。保留双马尾原生正文识别。默认跳过重写前额外保存，已有保存不再单独阻塞生成，可在设置中关闭。保留手动和自动重写、版本切换及完成后保存。",
     "homePage": "https://github.com/errenmu530-coder/SillyTavern-Auto-Rewrite-Fast",
     "loading_order": 220,
     "requires": [],

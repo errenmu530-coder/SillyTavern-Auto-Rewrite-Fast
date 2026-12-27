@@ -3,16 +3,17 @@ import { getContext } from '../../../extensions.js';
 import { SWIPE_STATE } from '../../../constants.js';
 import { hasPendingFileAttachment } from '../../../chats.js';
 import { getRegexedString, regex_placement } from '../../regex/engine.js';
-import { createRewriteUI } from './ui.js?v=3.5.1-fast.4';
-import { createModelRouting } from './model-routing.js?v=3.5.1-fast.4';
+import { createRewriteUI } from './ui.js?v=3.5.1-fast.5';
+import { createModelRouting } from './model-routing.js?v=3.5.1-fast.5';
 import { normalizeEntry, ensureFeedbackLibrary, composedFeedback, rebindCharacter } from './feedback-library.js';
 import { backgroundDelay, createBackgroundScheduler, disposeBackgroundDelays } from './background-scheduler.js';
 import { observeStream, releaseFinishedStream, resetStreamWatch } from './stream-save.js';
-import { mvuBusy, mvuFeedback, prepareMvu, resetMvuFeedback, finishMvu, syncMvuChat, waitMvuWindow } from './mvu-compat.js';
+import { mvuBusy, mvuFeedback, prepareMvu, resetMvuFeedback, finishMvu, syncMvuChat, waitMvuWindow } from './mvu-compat.js?v=3.5.1-fast.5';
 import { canRewriteInplace, prepareInplace, generateInplace, waitForNativeGeneration, commitInplace, restoreInplace,
-    recoverInplace, ownsInplace, updateInplacePrompts, clearInplacePrompts, getInplaceReply, rememberStoppedInplace } from './inplace-rewrite.js?v=3.5.1-fast.4';
-import { REVISION, TEMP, remember, collapse, restore, recover, markStaging, liveReply, showStaging, versionLink, jumpVersion, ownsTail, rememberStoppedFallback } from './revisions.js';
+    markProtected, recoverInplace, ownsInplace, updateInplacePrompts, clearInplacePrompts, getInplaceReply, rememberStoppedInplace } from './inplace-rewrite.js?v=3.5.1-fast.5';
+import { REVISION, TEMP, remember, collapse, restore, recover, markStaging, liveReply, showStaging, versionLink, jumpVersion, ownsTail, rememberStoppedFallback } from './revisions.js?v=3.5.1-fast.5';
 
+import { createFinishGuard } from './finish-guard.js?v=3.5.1-fast.5';
 const KEY = 'rewrite_writer';
 const RUNTIME = Symbol.for('st.auto-rewrite.standalone');
 const DEFAULT_FEEDBACK_NAME = '默认修改意见';
@@ -242,6 +243,14 @@ let mvuReadyAt = 0;
 let status = '等待下一次生成';
 const subscriptions = [];
 const quickDrafts = new Map();
+const guard = createFinishGuard({
+    isRewrite: () => !!running,
+    current: job => installed && (job ? sameJob(job) && !job.stopRequested && !job.settled && !job.generationFinished
+        : !running && cycle?.eligible && !cycle.attempted && cycle.key === chatKey()),
+    owns: ownsInplace,
+    occupied: () => composerBusy() || !!document.querySelector('#chat .edit_textarea, #chat .mes_edit_textarea, #chat .reasoning_edit_textarea'),
+    mark: markProtected, update: () => ui?.refresh(),
+});
 
 function getQuickDraft(key = chatKey()) {
     let draft = quickDrafts.get(key);
@@ -376,17 +385,18 @@ function view() {
     const ctx = getContext();
     const reply = running && chatKey(ctx) === running.key && ctx.chat[running.index] === running.source
         ? liveReply(running) ?? { ...running.attempt, message: running.source, preview: !running.cancelled } : latestReply(ctx);
+    const finish = guard.state();
     const saved = reply?.message.extra?.[REVISION];
     const blocker = rewriteBlocker(ctx);
     // The native target swipe may be one past the array end until the first
     // response. The native history picker uses the saved versions.
     const waiting = Boolean(manualWait && reply && manualWait.key === reply.key && manualWait.index === reply.index);
     const busyComposer = composerBusy();
-    return { reply, link: running ? null : versionLink(reply), status, busy: Boolean(running), cancelled: Boolean(running?.cancelled),
+    return { reply, finish, link: running ? null : versionLink(reply), status:finish?.label ?? status, busy: Boolean(running), cancelled: Boolean(running?.cancelled),
         stopping: Boolean(running?.stopRequested), stopped: Boolean(saved?.stopped),
         parallelSave: Boolean(running?.skipPreSave && core.isChatSaving),
         networkLabelAtStart: running?.networkLabelAtStart,
-        receiving: Boolean(running?.generating && !running.generationFinished && !running.replyReceived && !running.stopRequested && !running.cancelled),
+        receiving: Boolean(!finish && running?.generating && !running.generationFinished && !running.replyReceived && !running.stopRequested && !running.cancelled),
         canBrowse: Boolean(running && !running.cancelled && chatKey(ctx) === running.key && ctx.chat[running.index] === running.source),
         idle: !core.isChatSaving && !blocker, canRewrite: !running && !busyComposer
             && (!blocker || blocker === '正在保存聊天' || (core.isChatSaving && blocker === '正在完成回复收尾')),
@@ -480,10 +490,11 @@ async function jump(attempt, target) {
     finally { ui?.refresh(); }
 }
 
-function subscribe(type, handler) {
+function subscribe(type, handler, early = false) {
     if (!type) return;
     const ctx = getContext();
-    ctx.eventSource.on(type, handler);
+    if (early && typeof ctx.eventSource.makeFirst === 'function') ctx.eventSource.makeFirst(type, handler);
+    else ctx.eventSource.on(type, handler);
     subscriptions.push([type, handler]);
 }
 
@@ -580,7 +591,9 @@ ${quickText}`)
         original: structuredClone(attempt.message), prefix: ctx.chat.slice(0, attempt.index),
         cancelled: false, generating: false, automatic, skipPreSave, notice: notice ?? beginNotice(), quickUsedText: quickText,
         timing: { startedAt: automatic && Number.isFinite(firstStarted) ? Math.min(firstStarted, now) : now, rewriteStartedAt: now } };
+    guard.clear();
     running = job;
+    guard.log('开始重写');
     setStatus('正在准备重写');
     try {
         prepareMvu(job);
@@ -617,6 +630,10 @@ ${quickText}`)
         if (!sameJob(job) || job.stopRequested) throw new Error('重写已取消或聊天已变化');
         job.networkLabelAtStart = document.querySelector('#generation_network_status > [role="status"]');
         job.generating = true;
+        job.releaseInputs = () => {
+            clearInplacePrompts(job);
+            job.route?.release();
+        };
         setStatus(`${automatic ? '正在自动重写' : '正在重写'} · ${job.route.label}`);
         let last;
         try {
@@ -629,6 +646,8 @@ ${quickText}`)
         } catch (error) {
             if (!job.stopRequested || !job.stoppedDraft || !sameJob(job)) throw error;
         } finally {
+            guard.log('酒馆生成方法已返回');
+            guard.clear();
             job.generationFinished = true;
             job.route.release();
         }
@@ -644,6 +663,7 @@ ${quickText}`)
         if (job.inplace) await commitInplace(job, last);
         else await collapse(job, last);
         job.completed = true;
+        guard.log('重写保存完成');
         if (!job.stopRequested && !job.cancelled && job.quickUsedText) {
             const currentQuick = getQuickDraft(job.key);
             if (currentQuick.text.trim() === job.quickUsedText) {
@@ -660,7 +680,10 @@ ${quickText}`)
     } catch (error) {
         job.route?.release();
         job.timing.finishedAt ??= Date.now();
-        if (!job.settled && job.stopRequested && job.stoppedDraft && sameJob(job)) {
+        if (!job.settled && job.protectedText && job.inplace && sameJob(job) && ownsInplace(job)) {
+            setStatus('已保留双版本，后续处理异常，请核对变量');
+            globalThis.toastr?.warning(status);
+        } else if (!job.settled && job.stopRequested && job.stoppedDraft && sameJob(job)) {
             // Keep the stopped reply and its recovery receipt if a save/listener
             // fails. A post-processing error must never discard received prose.
             setStatus('已停止，重写稿已保留，收尾未完成；请保留正文并刷新恢复');
@@ -682,21 +705,30 @@ ${quickText}`)
         clearInplacePrompts(job);
         job.notice?.finish(Boolean(job.completed && !job.cancelled && !job.stopRequested));
         showStaging();
-        if (running === job) running = null;
+        if (running === job) { guard.clear(); running = null; }
         ui?.sync();
         ui?.refresh();
     }
 }
 
+let recovering = false;
 async function recoverInterrupted() {
-    if (!installed || running || !isIdle()) return;
+    if (!installed || running || !isIdle() || recovering) return;
+    recovering = true;
     try {
         const inplace = await recoverInplace();
         const recovered = inplace || await recover();
-        if (recovered === 'stopped') setStatus('已恢复停止时保留的重写稿，原稿仍在上一版');
+        if (recovered === 'pair') {
+            setStatus('已保留原稿和重写稿，请核对变量');
+            globalThis.toastr?.info(status);
+        } else if (recovered === 'inspect') {
+            setStatus('检测到不同版本，已保留现场，请核对正文');
+            globalThis.toastr?.warning(status);
+        } else if (recovered === 'stopped') setStatus('已恢复停止时保留的重写稿，原稿仍在上一版');
         else if (recovered) setStatus('已清理中断的重写，原稿已恢复');
     }
     catch (error) { console.error('[Auto Rewrite] Recovery', error); }
+    finally { recovering = false; }
     ui?.refresh();
 }
 
@@ -707,7 +739,7 @@ export function enable() {
     scheduler = createBackgroundScheduler(drainQueue);
     globalThis[RUNTIME] = { disable };
     const { eventTypes: events } = getContext();
-    ui = createRewriteUI({ getSettings: settings, getView: view, onVersions: openVersions, onRewrite: manualRewrite, onJump: jump,
+    ui = createRewriteUI({ guard, getSettings: settings, getView: view, onVersions: openVersions, onRewrite: manualRewrite, onJump: jump,
         getRouting: () => routing.describe(settings()),
         onRoute: value => { Object.assign(settings(), value); getContext().saveSettingsDebounced(); },
         onRefreshModels: signal => routing.refreshModels({ ...settings() }, signal),
@@ -774,6 +806,7 @@ export function enable() {
         }
         clearPending();
         resetStreamWatch();
+        guard.clear();
         cycle = { id: ++sequence, key: chatKey(), attempted: false,
             eligible: [undefined, 'normal', 'regenerate', 'swipe'].includes(type) && isSingleChat(getContext()) };
         ui?.refresh();
@@ -784,6 +817,10 @@ export function enable() {
         if (fastMode(ctx) && ctx.streamingProcessor) observeStream(ctx.streamingProcessor, cycle.key);
     });
     subscribe(events.MESSAGE_RECEIVED, (id, type) => {
+        if (type !== 'quiet' && type !== 'first_message' && Number(id) === getContext().chat.length - 1) {
+            guard.ended(running, true);
+            guard.log('到达接收回调');
+        }
         if (running?.generating && !running.generationFinished && !running.stopRequested
             && type !== 'quiet' && sameJob(running) && Number(id) === getContext().chat.length - 1
             && (running.inplace ? ownsInplace(running) : ownsTail(running))) {
@@ -804,9 +841,13 @@ export function enable() {
         queue();
     });
     subscribe(events.GENERATION_ENDED, () => {
+        // TT unlocks its UI before it awaits MESSAGE_RECEIVED. An earlier
+        // listener may never return, so observe the end here as well.
+        guard.ended(running);
+        guard.log('收到生成结束通知');
         if (!running) mvuReadyAt = Date.now() + 3100;
         ui?.refresh(); queue();
-    });
+    }, true);
     subscribe('generation-notifications:finished', queue);
     subscribe(events.MESSAGE_EDITED, id => {
         // Automatic finalization may accept MVU's programmatic text additions,
@@ -825,6 +866,7 @@ export function enable() {
         // Tavern Helper emits this shared event for its own requests, including
         // MVU extra analysis. Only a native chat stop should cancel the rewrite.
         if (typeof generationId === 'string' && generationId) return;
+        guard.clear();
         resetStreamWatch();
         clearPending(); cycle = null;
         const job = running;
@@ -853,6 +895,7 @@ export function enable() {
     });
     for (const type of [events.CHAT_CHANGED, events.MAIN_API_CHANGED, events.OAI_PRESET_CHANGED_BEFORE,
         events.CONNECTION_PROFILE_LOADED]) subscribe(type, () => {
+        guard.clear();
         resetStreamWatch();
         clearPending(); cycle = null;
         if (running) { running.cancelled = true; running.route?.release(); running.timing.finishedAt ??= Date.now(); }
@@ -885,6 +928,7 @@ function resumeBackgroundWork() {
 }
 
 export function disable() {
+    guard.clear();
     installed = false;
     running?.route?.release();
     resetStreamWatch();
